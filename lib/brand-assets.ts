@@ -16,6 +16,25 @@ export function isBrandAsset(path: string) {
   return brandAssets.some(asset => asset.src === path);
 }
 
+const localCoverPattern = /^\/media\/cover\/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}(?:\.webp)?$/;
+const blobCoverPathPattern = /^\/(?:ratnagam\/)?covers\/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.webp$/;
+
+export function isLocalUploadedCover(path: string) {
+  return localCoverPattern.test(path);
+}
+
+export function isBlobUploadedCover(path: string) {
+  if (!path.startsWith("https://")) return false;
+  try {
+    const url = new URL(path);
+    return url.protocol === "https:"
+      && url.hostname.endsWith(".blob.vercel-storage.com")
+      && blobCoverPathPattern.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
 export function isUploadedCover(path: string) {
-  return /^\/media\/cover\/[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(path);
+  return isLocalUploadedCover(path) || isBlobUploadedCover(path);
 }

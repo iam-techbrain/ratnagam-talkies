@@ -1,22 +1,23 @@
-import { isUploadedCover } from "../../../../lib/brand-assets";
+import { isLocalUploadedCover } from "../../../../lib/brand-assets";
 import { coverPrefix, readCover } from "../../../../lib/cover-media";
-import { and, eq } from "drizzle-orm";
-import { getDb } from "../../../../db";
-import { entries } from "../../../../db/schema";
-import { getCustomContent } from "../../../../lib/portfolio-data";
 import { getPortfolioAdmin } from "../../../../lib/portfolio-admin";
+import { getCustomContent } from "../../../../lib/portfolio-data";
+import { readFreshStore } from "../../../../lib/storage";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(_request: Request, { params }: { params: Promise<{ key: string }> }) {
   const { key } = await params;
   const cover = `${coverPrefix}${key}`;
-  if (!isUploadedCover(cover)) return new Response(null, { status: 404 });
-  const [published] = await getDb().select({ id: entries.id }).from(entries)
-    .where(and(eq(entries.cover, cover), eq(entries.status, "published"))).limit(1);
+  if (!isLocalUploadedCover(cover)) return new Response(null, { status: 404 });
+
+  const { store } = await readFreshStore();
+  const published = store.entries.some(entry => entry.cover === cover && entry.status === "published");
   if (!published) {
     const { services } = await getCustomContent();
-    if (!services.some(service => service.cover === cover) && !await getPortfolioAdmin()) return new Response(null, { status: 404 });
+    if (!services.some(service => service.cover === cover) && !await getPortfolioAdmin()) {
+      return new Response(null, { status: 404 });
+    }
   }
 
   const image = await readCover(cover);

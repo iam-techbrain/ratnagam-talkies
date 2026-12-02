@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type FormEvent, type ReactNode } from "react";
-import { brandAssets } from "../../lib/brand-assets";
+import { brandAssets, isUploadedCover } from "../../lib/brand-assets";
 import { sectionSchemas, type CustomContent, type StudioContent } from "../../lib/studio-content";
 
 type Section = "studio" | "services";
@@ -52,6 +52,19 @@ export default function WebsiteEditor({ section, initialContent, busy, setBusy, 
       services: services.map(service => ({ ...service, items: service.items.map(item => item.trim()).filter(Boolean) })),
     };
     const form = new FormData(event.currentTarget);
+    let totalBytes = 0;
+    for (const [key, value] of form.entries()) {
+      if (!key.startsWith("serviceCover_") || !(value instanceof File) || !value.size) continue;
+      if (value.size >= 2 * 1024 * 1024) {
+        setFeedback({ text: "Choose a JPG, PNG, or WebP image under 2 MB.", error: true });
+        return;
+      }
+      totalBytes += value.size;
+      if (totalBytes > 4 * 1024 * 1024) {
+        setFeedback({ text: "Upload up to 4 MB of service images at a time.", error: true });
+        return;
+      }
+    }
     form.set("action", "content");
     form.set("section", section);
     form.set("value", JSON.stringify(data[section]));
@@ -123,10 +136,10 @@ export default function WebsiteEditor({ section, initialContent, busy, setBusy, 
             <div className="form-pair">
               <label>Use brand artwork <select value={service.cover} onChange={event => setServices(current => replaceItem(current, index, { cover: event.target.value }))}>
                 <option value="">No image</option>
-                {service.cover.startsWith("/media/cover/") && <option value={service.cover}>Keep current upload</option>}
+                {isUploadedCover(service.cover) && <option value={service.cover}>Keep current upload</option>}
                 {brandAssets.map(asset => <option key={asset.src} value={asset.src}>{asset.name}</option>)}
               </select></label>
-              <label>Or upload an image <span className="field-help">JPG, PNG, or WebP, up to 5 MB</span><input key={fileRevision} type="file" name={`serviceCover_${index}`} accept="image/jpeg,image/png,image/webp" /></label>
+              <label>Or upload an image <span className="field-help">JPG, PNG, or WebP under 2 MB (converted to WebP)</span><input key={fileRevision} type="file" name={`serviceCover_${index}`} accept="image/jpeg,image/png,image/webp" /></label>
             </div>
             {service.cover && <img className="admin-cover-thumb" src={service.cover} alt="Current service image" width="120" />}
           </ListRow>)}

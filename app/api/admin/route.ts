@@ -1,15 +1,14 @@
 import { z } from "zod";
-import { and, eq } from "drizzle-orm";
-import { getDb, isDuplicateKey } from "../../../db";
-import { entries, siteContent, studioSettings } from "../../../db/schema";
-import { entryKinds, type Entry } from "../../../lib/portfolio";
-import { findEntry, parseContentValue } from "../../../lib/portfolio-data";
+import { entryKinds, startingWork, type Entry } from "../../../lib/portfolio";
 import { isBrandAsset, isUploadedCover } from "../../../lib/brand-assets";
 import { CoverError, deleteCover, maxCoverBytes, saveCover } from "../../../lib/cover-media";
 import { defaultContent, sectionSchemas, secureUrl, servicesSchema } from "../../../lib/studio-content";
 import { adminRequestOrigin, getPortfolioAdmin } from "../../../lib/portfolio-admin";
+import { readFreshStore, revalidatePortfolioCache, StorageError, writeStore } from "../../../lib/storage";
 
 export const dynamic = "force-dynamic";
+
+const maxRequestUploadBytes = 4 * 1024 * 1024;
 
 const entryForm = z.object({
   id: z.string().max(100),
@@ -36,20 +35,13 @@ function nextVersion(previous?: string) {
   return new Date(Math.max(Date.now(), (Number.isFinite(previousTimestamp) ? previousTimestamp : 0) + 1)).toISOString();
 }
 
-async function writeEntry(entry: Entry, prior?: Entry) {
-  const db = getDb();
-  if (prior?.updatedAt) {
-    const [result] = await db.update(entries).set(entry)
-      .where(and(eq(entries.id, prior.id), eq(entries.updatedAt, prior.updatedAt)));
-    return result.affectedRows > 0;
-  }
-  try {
-    await db.insert(entries).values(entry);
-    return true;
-  } catch (error) {
-    if (isDuplicateKey(error)) return false;
-    throw error;
-  }
+function findInStore(entries: Entry[], id: string) {
+  return entries.find(entry => entry.id === id) ?? startingWork.find(entry => entry.id === id);
+}
+
+function upsertEntry(entries: Entry[], updated: Entry) {
+  const exists = entries.some(entry => entry.id === updated.id);
+  return exists ? entries.map(entry => entry.id === updated.id ? updated : entry) : [updated, ...entries];
 }
 
 async function saveEntry(form: FormData) {
@@ -58,7 +50,8 @@ async function saveEntry(form: FormData) {
   if (!parsed.success) return failure(parsed.error.issues[0].message, 400);
 
   const { clearCover, brandAsset, id: existingId, version, ...fields } = parsed.data;
-  const prior = existingId ? await findEntry(existingId) : undefined;
+  const { store, etag } = await readFreshStore();
+  const prior = existingId ? findInStore(store.entries, existingId) : undefined;
   if (existingId && (!prior || prior.status === "removed")) return failure("This entry is unavailable.", 404);
   if (prior && version !== prior.updatedAt) return failure("This entry changed in another session. Refresh and try again.", 409);
 
@@ -66,34 +59,39 @@ async function saveEntry(form: FormData) {
   const cover = uploaded || brandAsset || (clearCover ? "" : (prior?.cover ?? ""));
 
   const now = nextVersion(prior?.updatedAt);
-  const updated = {
+  const updated: Entry = {
     ...fields,
     id: existingId || crypto.randomUUID(),
     cover,
     updatedAt: now,
     publishedAt: fields.status === "published" ? (prior?.publishedAt || now) : (prior?.publishedAt || ""),
   };
-  const saved = await writeEntry(updated, prior);
-  if (!saved) {
+
+  try {
+    await writeStore({ ...store, entries: upsertEntry(store.entries, updated) }, etag);
+  } catch (error) {
     if (uploaded) await deleteCover(uploaded);
-    return failure("This entry changed in another session. Refresh and try again.", 409);
+    throw error;
   }
+
   if (prior?.cover && prior.cover !== cover) await deleteCover(prior.cover);
+  revalidatePortfolioCache();
   return Response.json({ entry: updated }, { headers: { "Cache-Control": "no-store" } });
 }
 
 async function removeEntry(form: FormData) {
   const id = form.get("id");
   if (typeof id !== "string" || !id || id.length > 100) return failure("Invalid entry.", 400);
-  const entry = await findEntry(id);
+  const { store, etag } = await readFreshStore();
+  const entry = findInStore(store.entries, id);
   if (!entry || entry.status === "removed") return failure("This entry is unavailable.", 404);
   if (form.get("version") !== entry.updatedAt) return failure("This entry changed in another session. Refresh and try again.", 409);
 
   // Preserve a tombstone for bundled work so that removed projects stay removed.
-  const removal = { ...entry, status: "removed", cover: "", updatedAt: nextVersion(entry.updatedAt) } as const;
-  const removed = await writeEntry(removal, entry);
-  if (!removed) return failure("This entry changed in another session. Refresh and try again.", 409);
+  const removal: Entry = { ...entry, status: "removed", cover: "", updatedAt: nextVersion(entry.updatedAt) };
+  await writeStore({ ...store, entries: upsertEntry(store.entries, removal) }, etag);
   if (entry.cover) await deleteCover(entry.cover);
+  revalidatePortfolioCache();
   return Response.json({ removed: id }, { headers: { "Cache-Control": "no-store" } });
 }
 
@@ -105,8 +103,9 @@ async function saveSettings(form: FormData) {
   const parsed = schema.safeParse(Object.fromEntries(form));
   if (!parsed.success) return failure(parsed.error.issues[0].message, 400);
 
-  await getDb().insert(studioSettings).values({ id: "studio", ...parsed.data })
-    .onDuplicateKeyUpdate({ set: parsed.data });
+  const { store, etag } = await readFreshStore();
+  await writeStore({ ...store, settings: parsed.data }, etag);
+  revalidatePortfolioCache();
   return Response.json({ settings: parsed.data }, { headers: { "Cache-Control": "no-store" } });
 }
 
@@ -122,18 +121,23 @@ async function saveContent(form: FormData) {
   if (section === "services") return saveServices(form, value);
   const parsed = sectionSchemas[section].safeParse(value);
   if (!parsed.success) return failure(parsed.error.issues[0].message, 400);
-  const content = { value: JSON.stringify(parsed.data), revision: crypto.randomUUID() };
-  await getDb().insert(siteContent).values({ section, ...content })
-    .onDuplicateKeyUpdate({ set: content });
+
+  const { store, etag } = await readFreshStore();
+  await writeStore({
+    ...store,
+    content: { ...store.content, [section]: parsed.data },
+    contentRevisions: { ...store.contentRevisions, [section]: crypto.randomUUID() },
+  }, etag);
+  revalidatePortfolioCache();
   return Response.json({ content: parsed.data }, { headers: { "Cache-Control": "no-store" } });
 }
 
 async function saveServices(form: FormData, value: unknown) {
   const parsed = servicesSchema.safeParse(value);
   if (!parsed.success) return failure(parsed.error.issues[0].message, 400);
-  const db = getDb();
-  const [stored] = await db.select().from(siteContent).where(eq(siteContent.section, "services")).limit(1);
-  const previous = servicesSchema.safeParse(parseContentValue(stored?.value));
+
+  const { store, etag } = await readFreshStore();
+  const previous = servicesSchema.safeParse(store.content.services);
   const covers = new Set((previous.success ? previous.data : defaultContent.services).map(service => service.cover));
   if (parsed.data.some(item => isUploadedCover(item.cover) && !covers.has(item.cover))) {
     return failure("One of the selected service covers is unavailable. Refresh and try again.", 409);
@@ -143,9 +147,13 @@ async function saveServices(form: FormData, value: unknown) {
   let uploadedBytes = 0;
   for (const index of parsed.data.keys()) {
     const input = form.get(`serviceCover_${index}`);
-    if (input instanceof File) uploadedBytes += input.size;
-    if (uploadedBytes > 3 * maxCoverBytes) return failure("Upload up to 15 MB of service images at a time.", 413);
+    if (input instanceof File && input.size > 0) {
+      if (input.size >= maxCoverBytes) return failure("Choose a JPG, PNG, or WebP image under 2 MB.", 400);
+      uploadedBytes += input.size;
+    }
+    if (uploadedBytes > maxRequestUploadBytes) return failure("Upload up to 4 MB of service images at a time.", 413);
   }
+
   try {
     for (const [index, item] of parsed.data.entries()) {
       const uploaded = await saveCover(form.get(`serviceCover_${index}`));
@@ -159,26 +167,20 @@ async function saveServices(form: FormData, value: unknown) {
     throw error;
   }
 
-  const content = { value: JSON.stringify(parsed.data), revision: crypto.randomUUID() };
-  let saved = false;
-  if (stored) {
-    const [result] = await db.update(siteContent).set(content)
-      .where(and(eq(siteContent.section, "services"), eq(siteContent.revision, stored.revision)));
-    saved = result.affectedRows > 0;
-  } else {
-    try {
-      await db.insert(siteContent).values({ section: "services", ...content });
-      saved = true;
-    } catch (error) {
-      if (!isDuplicateKey(error)) throw error;
-    }
-  }
-  if (!saved) {
+  try {
+    await writeStore({
+      ...store,
+      content: { ...store.content, services: parsed.data },
+      contentRevisions: { ...store.contentRevisions, services: crypto.randomUUID() },
+    }, etag);
+  } catch (error) {
     await Promise.all(uploads.map(deleteCover));
-    return failure("Services changed in another session. Refresh and try again.", 409);
+    throw error;
   }
+
   const current = new Set(parsed.data.map(service => service.cover));
   await Promise.all([...covers].filter(cover => !current.has(cover)).map(deleteCover));
+  revalidatePortfolioCache();
   return Response.json({ content: parsed.data }, { headers: { "Cache-Control": "no-store" } });
 }
 
@@ -186,7 +188,9 @@ export async function POST(request: Request) {
   if (!adminRequestOrigin(request)) return failure("Open Studio Admin directly and try again.", 403);
   if (!await getPortfolioAdmin()) return failure("Studio administrator access is required.", 403);
   if (!request.headers.get("content-type")?.startsWith("multipart/form-data;")) return failure("Unsupported request format.", 415);
-  if (Number(request.headers.get("content-length")) > 3 * maxCoverBytes + 128 * 1024) return failure("Upload up to 15 MB of images at a time.", 413);
+  if (Number(request.headers.get("content-length")) > maxRequestUploadBytes + 256 * 1024) {
+    return failure("Upload up to 4 MB of images at a time.", 413);
+  }
 
   try {
     const form = await request.formData();
@@ -198,7 +202,7 @@ export async function POST(request: Request) {
       default: return failure("Unknown action.", 400);
     }
   } catch (error) {
-    if (error instanceof CoverError) return failure(error.message, error.status);
+    if (error instanceof CoverError || error instanceof StorageError) return failure(error.message, error.status);
     console.error("Portfolio admin request failed", error);
     return failure("The change could not be saved. Please try again.", 500);
   }

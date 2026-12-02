@@ -19,7 +19,7 @@ function panelUrl(panel: Panel) {
   return panel === "dashboard" ? "/admin" : `/admin?panel=${panel}`;
 }
 
-export default function AdminEditor({ panel, entries, content, passwordChanged }: { panel: Panel; entries: Entry[]; content: CustomContent; passwordChanged: boolean }) {
+export default function AdminEditor({ panel, entries, content }: { panel: Panel; entries: Entry[]; content: CustomContent }) {
   const [savedContent, setContent] = useState(content);
   const [busy, setBusy] = useState(false);
   const heading = panels.find(item => item.id === panel)?.label ?? (panel === "projects" ? "Portfolio Work" : "Dashboard");
@@ -31,7 +31,6 @@ export default function AdminEditor({ panel, entries, content, passwordChanged }
         <Brand />
         <div className="admin-account-actions">
           <a className="button outline" href="/">View Website</a>
-          <a className="button outline" href="/admin?panel=password">Change Password</a>
           <form action="/api/admin/auth" method="post">
             <button className="button outline" name="action" value="logout" type="submit">Sign Out</button>
           </form>
@@ -41,7 +40,6 @@ export default function AdminEditor({ panel, entries, content, passwordChanged }
     <main className="wrap admin-main">
       <p className="eyebrow">Ratnagam Talkies Studio Admin</p>
       <h1>{heading}</h1>
-      {passwordChanged && <p className="admin-feedback" role="status">Password changed.</p>}
       <nav className="work-filters admin-tabs admin-section-nav" aria-label="Admin sections">
         <a href="/admin" aria-current={panel === "dashboard" ? "page" : undefined}>Dashboard</a>
         {panels.map(item => <a key={item.id} href={panelUrl(item.id)} aria-current={panel === item.id ? "page" : undefined}>{item.label}</a>)}
@@ -96,6 +94,11 @@ function EntryEditor({ initialEntries, blog, defaultAuthor }: { initialEntries: 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = new FormData(event.currentTarget);
+    const coverFile = form.get("coverFile");
+    if (coverFile instanceof File && coverFile.size >= 2 * 1024 * 1024) {
+      setFeedback({ text: "Choose a JPG, PNG, or WebP image under 2 MB.", error: true });
+      return;
+    }
     form.set("action", "save");
     setBusy(true);
     setFeedback(null);
@@ -175,7 +178,7 @@ function EntryEditor({ initialEntries, blog, defaultAuthor }: { initialEntries: 
             {blog ? <input name="year" type="hidden" value={selected?.year ?? ""} /> : <label>Year <input name="year" inputMode="numeric" pattern="[0-9]{4}" maxLength={4} defaultValue={selected?.year} /></label>}
             <label>{blog ? "Reference link" : "Film or project link"} <input name="link" type="url" maxLength={1000} placeholder="https://" defaultValue={selected?.link} /></label>
             <div className="form-pair">
-              <label>Upload cover image <span className="field-help">JPG, PNG, or WebP up to 5 MB</span><input name="coverFile" type="file" accept="image/jpeg,image/png,image/webp" /></label>
+              <label>Upload cover image <span className="field-help">JPG, PNG, or WebP under 2 MB (converted to WebP)</span><input name="coverFile" type="file" accept="image/jpeg,image/png,image/webp" /></label>
               <label>Or use brand artwork <select name="brandAsset" defaultValue="">
                 <option value="">Keep current image</option>
                 {brandAssets.map(asset => <option key={asset.src} value={asset.src}>{asset.name}</option>)}

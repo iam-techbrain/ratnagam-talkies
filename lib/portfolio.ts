@@ -1,11 +1,29 @@
-import type { entries, studioSettings } from "../db/schema";
-
 export const projectKinds = ["studio", "personal", "group"] as const;
 export const entryKinds = [...projectKinds, "blog"] as const;
 
-export type Entry = typeof entries.$inferSelect;
-export type EntryKind = Entry["kind"];
-export type Settings = Omit<typeof studioSettings.$inferSelect, "id">;
+export type EntryKind = (typeof entryKinds)[number];
+export type EntryStatus = "draft" | "published" | "removed";
+
+export type Entry = {
+  id: string;
+  title: string;
+  kind: EntryKind;
+  category: string;
+  summary: string;
+  body: string;
+  link: string;
+  cover: string;
+  year: string;
+  credits: string;
+  status: EntryStatus;
+  updatedAt: string;
+  publishedAt: string;
+};
+
+export type Settings = {
+  partnerName: string;
+  partnerUrl: string;
+};
 
 export const kinds: Record<EntryKind, string> = {
   studio: "Studio work",
